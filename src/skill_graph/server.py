@@ -17,6 +17,7 @@ from pydantic import ValidationError as PydanticValidationError
 from skill_graph.graph import GraphManager, SkillGraph
 from skill_graph.models import (
     DeleteResult,
+    DecomposeResult,
     DomainDiscoveryResult,
     GraphNotFoundError,
     GraphSummary,
@@ -152,6 +153,54 @@ def _extract_json_array(text: str) -> list:
 def _batch_items(items: list, batch_size: int) -> list[list]:
     """Split *items* into consecutive batches of *batch_size*."""
     return [items[i : i + batch_size] for i in range(0, len(items), batch_size)]
+
+
+_STAGE1_SYSTEM = METHODOLOGY_CONTEXT + """
+
+## Your Task
+
+Analyze the monolithic Markdown skill file provided. Return a JSON array where each item
+represents one node in the decomposed skill graph. Include a root node named "skill" of
+type "map-of-content" as the entry point.
+
+Return ONLY a valid JSON array with no other text. Each item must have these fields:
+- "name": kebab-case identifier (unique, will become the filename)
+- "type": one of "map-of-content", "leaf-skill", "shared-concept", "reference"
+- "description": 1-2 sentence description of when an agent should load this node
+- "source_heading": the heading from the source file this node corresponds to (empty string for root)
+- "links": list of other node names this node links to (kebab-case)
+- "tags": list of tag strings (can be empty)
+
+Example output:
+[
+  {"name": "skill", "type": "map-of-content", "description": "Entry point for deployment workflows.", "source_heading": "", "links": ["deploy-aws", "rollback"], "tags": ["deployment"]},
+  {"name": "deploy-aws", "type": "leaf-skill", "description": "Step-by-step AWS ECS deployment procedure.", "source_heading": "## Deploy to AWS", "links": ["rollback"], "tags": ["aws"]}
+]
+"""
+
+_STAGE2_SYSTEM = METHODOLOGY_CONTEXT + """
+
+## Your Task
+
+You are authoring node bodies for a skill graph being decomposed from a monolithic source file.
+
+You will be given:
+1. FULL INVENTORY: all node names and types in the graph (for wikilink awareness)
+2. SOURCE CONTENT: the original monolithic Markdown file
+3. BATCH: the specific nodes you must author in this call
+
+For each node in the BATCH, write a complete Markdown body following these rules:
+- Map-of-content nodes: short routing descriptions + wikilinks in prose (each link has 1-2 sentences explaining when/why to follow it). Keep under 80 lines.
+- Leaf-skill nodes: full standalone procedural content. Include Prerequisites, Procedure, and at least one wikilink in context (e.g., "if this fails, follow [[rollback]]").
+- Shared-concept nodes: organized by concept, not by caller. Include platform/variant sections as appropriate.
+- Reference nodes: structured data or reference material only.
+
+Wikilink rule: ALWAYS embed wikilinks in prose. Bad: `- [[rollback]]`. Good: `If deployment fails, follow [[rollback]] to revert.`
+
+Return ONLY a valid JSON array. Each item must have:
+- "name": the node name (exactly as given in the BATCH)
+- "body": the complete Markdown body (no frontmatter — that is added separately)
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -1397,6 +1446,148 @@ For common rule failures, suggest these fixes:
 
 List the highest-priority actions needed to make the graph valid, in order of importance.
 """
+
+
+# ---------------------------------------------------------------------------
+# decompose_skill: LLM-powered monolith decomposition
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+async def decompose_skill(
+    graph_name: str,
+    content: str | None = None,
+    file_path: str | None = None,
+    dry_run: bool = False,
+    batch_size: int = 4,
+    ctx: Context = None,
+) -> dict:
+    """Decompose a monolithic Markdown skill file into a full skill graph using LLM sampling.
+
+    Requires LLM sampling support from the MCP client (ctx.sample()).
+    Uses a 2-stage pipeline: Stage 1 produces a node inventory; Stage 2 authors each node
+    body in batches. Runs validate_graph automatically unless dry_run=True.
+    """
+    manager, storage, validator = _get_ctx_objects(ctx)
+
+    # --- Stage 0: Input validation ---
+    if content is None and file_path is None:
+        raise ToolError("Provide either content or file_path, not neither.")
+
+    if content is None:
+        path = Path(file_path)
+        if not path.exists():
+            raise ToolError(f"file_path '{file_path}' not found or does not exist.")
+        content = path.read_text(encoding="utf-8")
+
+    if storage.graph_exists(graph_name):
+        raise ToolError(
+            f"Graph '{graph_name}' already exists. "
+            "Delete it first or choose a new name."
+        )
+
+    # --- Stage 1: Node inventory ---
+    stage1_prompt = (
+        f"Here is the monolithic Markdown skill file to decompose:\n\n"
+        f"---\n{content}\n---\n\n"
+        "Return the node inventory JSON array now."
+    )
+    try:
+        stage1_result = await ctx.sample(
+            stage1_prompt,
+            system_prompt=_STAGE1_SYSTEM,
+            max_tokens=4096,
+        )
+    except Exception as exc:
+        if "sampling" in str(exc).lower() or "not supported" in str(exc).lower():
+            raise ToolError(
+                "decompose_skill requires LLM sampling support. "
+                "Your MCP client does not support ctx.sample()."
+            ) from exc
+        raise ToolError(f"Stage 1 sampling failed: {exc}") from exc
+
+    try:
+        inventory = _extract_json_array(stage1_result.text or "")
+    except ValueError as exc:
+        raise ToolError(f"Stage 1 failed — {exc}") from exc
+
+    # --- Stage 2: Batch node authoring ---
+    inventory_summary = json.dumps(
+        [{"name": n.get("name"), "type": n.get("type")} for n in inventory],
+        indent=2,
+    )
+    batches = _batch_items(inventory, batch_size)
+    authored: dict[str, str] = {}  # name -> body
+    batch_errors: list[str] = []
+
+    for batch in batches:
+        batch_names = [n.get("name", "?") for n in batch]
+        stage2_prompt = (
+            f"FULL INVENTORY (all nodes in this graph):\n{inventory_summary}\n\n"
+            f"SOURCE CONTENT:\n---\n{content}\n---\n\n"
+            f"BATCH (author these nodes): {json.dumps(batch_names)}\n\n"
+            "Return the JSON array of authored node bodies now."
+        )
+        try:
+            stage2_result = await ctx.sample(
+                stage2_prompt,
+                system_prompt=_STAGE2_SYSTEM,
+                max_tokens=8192,
+            )
+            batch_nodes = _extract_json_array(stage2_result.text or "")
+            for node_body in batch_nodes:
+                if isinstance(node_body, dict) and "name" in node_body and "body" in node_body:
+                    authored[node_body["name"]] = node_body["body"]
+        except (ValueError, Exception) as exc:
+            batch_errors.append(
+                f"Batch {batch_names}: {exc}"
+            )
+
+    # --- Assembly: merge inventory + authored bodies into NodeSpec objects ---
+    nodes: list[NodeSpec] = []
+    for item in inventory:
+        name = item.get("name", "")
+        node_type = item.get("type", "leaf-skill")
+        description = item.get("description", "")
+        links = item.get("links", [])
+        tags = item.get("tags", [])
+        body = authored.get(name, "")
+
+        if not name or not body:
+            continue  # skip items with missing name or body (batch may have failed)
+
+        try:
+            fm = NodeFrontmatter(
+                name=name,
+                description=description,
+                type=NodeType(node_type),
+                links=[lnk for lnk in links if isinstance(lnk, str)],
+                tags=[t for t in tags if isinstance(t, str)],
+            )
+        except PydanticValidationError:
+            batch_errors.append(f"Node '{name}': invalid frontmatter, skipped.")
+            continue
+
+        file_path_resolved = storage.get_node_path(graph_name, name)
+        nodes.append(NodeSpec(frontmatter=fm, body=body, file_path=file_path_resolved))
+
+    # --- Stage 3: Write + validate (unless dry_run) ---
+    validation_report = None
+    if not dry_run:
+        storage.scaffold_graph(graph_name)
+        for node in nodes:
+            storage.write_node(graph_name, node)
+        graph = await manager.ensure_graph(graph_name)
+        validation_report = validator.validate(graph)
+
+    result = DecomposeResult(
+        graph_name=graph_name,
+        nodes=nodes,
+        validation_report=validation_report,
+        dry_run=dry_run,
+        batch_errors=batch_errors,
+    )
+    return result.model_dump()
 
 
 # ---------------------------------------------------------------------------
