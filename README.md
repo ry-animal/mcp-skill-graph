@@ -4,6 +4,61 @@ An MCP server for building, validating, and traversing **graph-structured agent 
 
 Skills are organized as a navigable graph where each node is a standalone Markdown file and edges are semantic wikilinks that tell an agent *when and why* to follow a connection.
 
+## Why Skill Graphs?
+
+Traditional agent skills are flat: one file, one capability, loaded in full. This works for simple tasks but breaks down when:
+
+- A domain is **too large for a single context window** — the LLM has to load everything even when it only needs one procedure
+- **Concepts repeat** across capabilities (error handling, auth patterns, rollback steps) and end up duplicated or inconsistent
+- The agent needs to **make routing decisions** before committing to a full procedure
+- Teams want **modular, version-controlled knowledge** they can diff, review, and update independently
+
+A skill graph solves this by treating skills as a **navigable network**. Each node is a small Markdown file. Edges are wikilinks embedded in prose that tell the agent *when and why* to follow a connection — not just that one exists.
+
+The mental model: a senior engineer onboarding you to a codebase. They don't hand you one giant doc. They give you a map, point you to the right modules, explain how pieces connect, and let you go deeper only where needed.
+
+### When to use this
+
+| Situation | Recommendation |
+|-----------|---------------|
+| Small, self-contained skill (< 200 lines) | Keep it flat. No graph needed. |
+| Skill with 3+ distinct procedures | Decompose into leaf nodes under a MoC |
+| Concepts reused across 2+ skills | Extract to a `shared-concept` node |
+| Domain too large for one context window | Full graph with MoC routing layer |
+| Existing monolithic skill file | Use `decompose_skill` to automate decomposition |
+
+---
+
+## How It Works
+
+An agent navigates a skill graph by reading nodes progressively:
+
+```
+Agent receives task → reads SKILL.md (root MoC)
+  → finds the right sub-domain → follows wikilink to sub-MoC
+    → identifies the right procedure → follows wikilink to leaf-skill
+      → executes the procedure → follows wikilinks to shared concepts as needed
+```
+
+At each step the agent only loads what it needs. A 500-line monolithic skill becomes a 5-node graph where the average interaction loads 2-3 nodes totaling ~100 lines.
+
+### Node authoring example
+
+A wikilink must always appear in prose that explains when to follow it:
+
+```markdown
+<!-- BAD: bare wikilink, no context -->
+- [[rollback]]
+
+<!-- GOOD: wikilink in prose with decision context -->
+If health checks fail after deployment, immediately follow [[rollback]] to revert
+to the last known good image tag.
+```
+
+This is enforced by Validation Rule 4 — `validate_graph` will flag bare wikilinks.
+
+---
+
 ## Architecture
 
 ```mermaid
