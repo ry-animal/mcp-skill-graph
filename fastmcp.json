@@ -1,0 +1,13 @@
+{
+  "name": "skill-graph-builder",
+  "description": "Build, validate, and traverse graph-structured agent skill systems using the Skill Graph methodology.",
+  "version": "0.1.0",
+  "entrypoint": "src/skill_graph/server.py",
+  "env": {
+    "SKILL_GRAPHS_BASE_PATH": {
+      "description": "Base directory where skill graph projects are stored. Defaults to ./graphs.",
+      "required": false,
+      "default": "./graphs"
+    }
+  }
+}
