@@ -1486,6 +1486,9 @@ async def decompose_skill(
             "Delete it first or choose a new name."
         )
 
+    if batch_size < 1:
+        raise ToolError("batch_size must be at least 1.")
+
     # --- Stage 1: Node inventory ---
     stage1_prompt = (
         f"Here is the monolithic Markdown skill file to decompose:\n\n"
@@ -1538,7 +1541,9 @@ async def decompose_skill(
             for node_body in batch_nodes:
                 if isinstance(node_body, dict) and "name" in node_body and "body" in node_body:
                     authored[node_body["name"]] = node_body["body"]
-        except (ValueError, Exception) as exc:
+        except ToolError:
+            raise
+        except Exception as exc:
             batch_errors.append(
                 f"Batch {batch_names}: {exc}"
             )
