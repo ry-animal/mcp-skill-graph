@@ -117,7 +117,18 @@ def _extract_json_array(text: str) -> list:
     # Strip code fences
     fenced = re.sub(r"```(?:json)?\s*", "", text).strip()
 
-    # Find outermost [ ... ]
+    # First pass: try direct parse (catches JSON objects wrapping arrays)
+    try:
+        parsed = json.loads(fenced)
+        if not isinstance(parsed, list):
+            raise ValueError(
+                f"LLM response is not a JSON array. Raw response:\n{text}"
+            )
+        return parsed
+    except json.JSONDecodeError:
+        pass  # Fall through to embedded extraction
+
+    # Second pass: find outermost [ ... ] for prose-embedded arrays
     start = fenced.find("[")
     end = fenced.rfind("]")
     if start == -1 or end == -1:

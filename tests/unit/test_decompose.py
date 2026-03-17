@@ -44,6 +44,12 @@ def test_extract_json_array_raises_with_raw_text():
     assert bad in str(exc_info.value)
 
 
+def test_extract_json_array_raises_on_object_wrapper():
+    from skill_graph.server import _extract_json_array
+    with pytest.raises(ValueError, match="not a JSON array"):
+        _extract_json_array('{"nodes": [{"name": "foo"}]}')
+
+
 # ---------------------------------------------------------------------------
 # _batch_items
 # ---------------------------------------------------------------------------
