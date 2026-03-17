@@ -242,3 +242,25 @@ async def test_decompose_batch_failure_recorded(storage, manager, validator):
     assert len(result["batch_errors"]) == 1
     assert "not a JSON array" in result["batch_errors"][0]
     assert len(result["nodes"]) == 4
+
+
+async def test_decompose_invalid_batch_size(storage, manager, validator):
+    ctx = make_ctx(storage, manager, validator)
+    with pytest.raises(Exception, match="batch_size"):
+        await decompose_skill(
+            graph_name="my-graph",
+            content="# Some skill\n\nContent.",
+            batch_size=0,
+            ctx=ctx,
+        )
+
+
+async def test_decompose_sampling_unavailable(storage, manager, validator):
+    ctx = make_ctx(storage, manager, validator)
+    ctx.sample = AsyncMock(side_effect=RuntimeError("sampling not supported by this client"))
+    with pytest.raises(Exception, match="sampling|ctx.sample"):
+        await decompose_skill(
+            graph_name="my-graph",
+            content="# Some skill\n\nContent.",
+            ctx=ctx,
+        )

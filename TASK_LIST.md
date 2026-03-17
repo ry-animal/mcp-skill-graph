@@ -289,8 +289,8 @@ LLM-powered decomposition of monolithic Markdown skill files into full skill gra
 
 ### G4 — Tests ✅
 **Files**: `tests/unit/test_decompose.py`, `tests/integration/test_server.py`
-- [x] 10 unit tests for helpers (`_extract_json_array` incl. object-wrapper case, `_batch_items`)
+- [x] 11 unit tests for helpers (incl. object-wrapper regression test)
 - [x] 6 unit tests for `decompose_skill` (missing args, graph exists, file not found, stage1 failure, dry_run, batch failure)
 - [x] 1 integration test: end-to-end mocked sampling → valid graph on disk
 
-**Result: 92/92 tests passing** ✅
+**Result: 94/94 tests passing** ✅
